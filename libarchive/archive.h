@@ -565,6 +565,14 @@ __LA_DECL int archive_read_append_filter_program_signature
 __LA_DECL la_ssize_t archive_read_set_format_from_filename(struct archive *,
     const char * /* filename */, la_ssize_t /* filename_length */);
 
+/*
+ * Set the directories in which external programs, such as the ones some
+ * filters fall back on, are looked up by name.  By default, PATH is used.
+ * The strings are copied.  On Windows, they are in UTF-8.
+ */
+__LA_DECL int archive_read_set_program_search_dirs(struct archive *,
+		     const char *const *dirs, size_t dir_count);
+
 /* Set various callbacks. */
 __LA_DECL int archive_read_set_open_callback(struct archive *,
     archive_open_callback *);
