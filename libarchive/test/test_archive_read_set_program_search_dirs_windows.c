@@ -40,6 +40,9 @@
  *    does not hand the list to SearchPathW().
  *  - An entry of the list that is a directory rather than a file is not
  *    the program, and the search goes on to the next entry.
+ *  - A file that has the program's name but cannot be run is the program
+ *    as far as this lookup is concerned, so the search stops there.  The
+ *    POSIX lookup skips such a file and goes on, and the man page says so.
  *  - A program name with no extension gets ".exe" appended, and so does one
  *    whose last dot-separated suffix is longer than four characters.
  *
@@ -149,6 +152,33 @@ put_program(const wchar_t *wdir, const wchar_t *name)
 	return (CopyFileW(comspec, dest, FALSE) != 0);
 }
 
+/*
+ * Puts a file that is not an executable image in a directory, under the
+ * name a program is looked up by.  Returns 0 if it can't.
+ */
+static int
+put_text_file(const wchar_t *wdir, const wchar_t *name)
+{
+	static const char text[] = "This is not an executable image.\r\n";
+	wchar_t path[2200];
+	HANDLE h;
+	DWORD written = 0;
+	int ok;
+
+	if (_snwprintf(path, sizeof(path) / sizeof(path[0]), L"%ls\\%ls",
+	    wdir, name) < 0)
+		return (0);
+	path[sizeof(path) / sizeof(path[0]) - 1] = L'\0';
+	h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+	    FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return (0);
+	ok = WriteFile(h, text, (DWORD)(sizeof(text) - 1), &written, NULL) &&
+	    written == sizeof(text) - 1;
+	CloseHandle(h);
+	return (ok);
+}
+
 /* Creates a directory inside a directory.  Returns 0 if it can't. */
 static int
 make_subdir(const wchar_t *wdir, const wchar_t *name)
@@ -245,7 +275,9 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	skipping("This lookup is only on Windows");
 #else
 	wchar_t wgood[2048], wempty[2048], wsemi[2048], wisdir[2048];
+	wchar_t wnotexe[2048];
 	char good[4096], empty[4096], semi[4096], isdir[4096];
+	char notexe[4096];
 	char good_slash[4200], missing[4200], explicit_path[4400];
 	char *p;
 	const char *dirs[2];
@@ -269,7 +301,10 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 		(int)sizeof(semi)) ||
 	    !make_dir(L"isdir", wisdir,
 		sizeof(wisdir) / sizeof(wisdir[0]), isdir,
-		(int)sizeof(isdir))) {
+		(int)sizeof(isdir)) ||
+	    !make_dir(L"notexe", wnotexe,
+		sizeof(wnotexe) / sizeof(wnotexe[0]), notexe,
+		(int)sizeof(notexe))) {
 		skipping("Can't create the directories for the test");
 		return;
 	}
@@ -277,12 +312,14 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	 * "myfilter" is the program.  "my.filter.long" is the same program
 	 * under a name whose last suffix is longer than four characters, so
 	 * ".exe" is appended to it as well.  "isdir" holds a directory named
-	 * like the program instead of the program.
+	 * like the program instead of the program, and "notexe" holds a file
+	 * that has the program's name but is not an executable image.
 	 */
 	if (!put_program(wgood, L"myfilter.exe") ||
 	    !put_program(wgood, L"my.filter.long.exe") ||
 	    !put_program(wsemi, L"myfilter.exe") ||
-	    !make_subdir(wisdir, L"myfilter.exe")) {
+	    !make_subdir(wisdir, L"myfilter.exe") ||
+	    !put_text_file(wnotexe, L"myfilter.exe")) {
 		skipping("Can't lay out the program that this test needs");
 		return;
 	}
@@ -336,6 +373,20 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	check_program(dirs, 1, cmd, 0);
 	dirs[1] = good;
 	check_program(dirs, 2, cmd, 1);
+
+	/*
+	 * A file that has the program's name but is not an executable image
+	 * is not skipped, though.  The lookup selects it, starting it fails,
+	 * and the directory that does have the program is never reached: the
+	 * second case here finds nothing, where the one above it finds the
+	 * program.  That is this platform's search, which does not consider
+	 * whether a file can be run; the POSIX lookup checks access(X_OK),
+	 * so "good" would win there.
+	 */
+	dirs[0] = notexe;
+	check_program(dirs, 1, cmd, 0);
+	dirs[1] = good;
+	check_program(dirs, 2, cmd, 0);
 
 	/* No directory at all means that no program is found by name. */
 	check_program(NULL, 0, cmd, 0);
