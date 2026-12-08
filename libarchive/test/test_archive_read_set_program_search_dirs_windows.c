@@ -40,6 +40,12 @@
  *    does not hand the list to SearchPathW().
  *  - An entry of the list that is a directory rather than a file is not
  *    the program, and the search goes on to the next entry.
+ *  - A file that has the program's name but cannot be run is the program
+ *    as far as this lookup is concerned, so the search stops there.  The
+ *    POSIX lookup skips such a file and goes on, and the man page says so.
+ *  - A name ending in ".bat" or ".cmd" is refused outright, because
+ *    CreateProcess() would hand such a file to cmd.exe, which resolves the
+ *    name again and so is not bound by the directories.
  *  - A program name with no extension gets ".exe" appended, and so does one
  *    whose last dot-separated suffix is longer than four characters.
  *
@@ -149,6 +155,84 @@ put_program(const wchar_t *wdir, const wchar_t *name)
 	return (CopyFileW(comspec, dest, FALSE) != 0);
 }
 
+/*
+ * Puts a text file in a directory, under the name a program is looked up
+ * by.  Returns 0 if it can't.
+ */
+static int
+put_text_file(const wchar_t *wdir, const wchar_t *name, const char *text)
+{
+	wchar_t path[2200];
+	size_t len = strlen(text);
+	HANDLE h;
+	DWORD written = 0;
+	int ok;
+
+	if (_snwprintf(path, sizeof(path) / sizeof(path[0]), L"%ls\\%ls",
+	    wdir, name) < 0)
+		return (0);
+	path[sizeof(path) / sizeof(path[0]) - 1] = L'\0';
+	h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+	    FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return (0);
+	ok = WriteFile(h, text, (DWORD)len, &written, NULL) &&
+	    written == len;
+	CloseHandle(h);
+	return (ok);
+}
+
+/*
+ * Prepends a directory to PATH, and hands back the old value so the caller
+ * can put it back.  CreateProcessW() gives the child no environment of its
+ * own, so it is this process's PATH that cmd.exe ends up searching.
+ * Returns 0 if it can't.
+ */
+static int
+path_prepend(const wchar_t *wdir, wchar_t **saved)
+{
+	wchar_t *old = NULL, *updated;
+	size_t count;
+	DWORD n;
+
+	*saved = NULL;
+	n = GetEnvironmentVariableW(L"PATH", NULL, 0);
+	if (n > 0) {
+		if ((old = malloc(n * sizeof(wchar_t))) == NULL)
+			return (0);
+		if (GetEnvironmentVariableW(L"PATH", old, n) != n - 1) {
+			free(old);
+			return (0);
+		}
+	}
+	count = wcslen(wdir) + (old != NULL ? wcslen(old) + 1 : 0) + 1;
+	if ((updated = malloc(count * sizeof(wchar_t))) == NULL) {
+		free(old);
+		return (0);
+	}
+	if (old != NULL)
+		_snwprintf(updated, count, L"%ls;%ls", wdir, old);
+	else
+		_snwprintf(updated, count, L"%ls", wdir);
+	updated[count - 1] = L'\0';
+	if (!SetEnvironmentVariableW(L"PATH", updated)) {
+		free(updated);
+		free(old);
+		return (0);
+	}
+	free(updated);
+	*saved = old;
+	return (1);
+}
+
+/* Puts PATH back to what path_prepend() found, and frees the old value. */
+static void
+path_restore(wchar_t *saved)
+{
+	SetEnvironmentVariableW(L"PATH", saved);
+	free(saved);
+}
+
 /* Creates a directory inside a directory.  Returns 0 if it can't. */
 static int
 make_subdir(const wchar_t *wdir, const wchar_t *name)
@@ -245,7 +329,10 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	skipping("This lookup is only on Windows");
 #else
 	wchar_t wgood[2048], wempty[2048], wsemi[2048], wisdir[2048];
+	wchar_t wnotexe[2048], wbatdir[2048];
 	char good[4096], empty[4096], semi[4096], isdir[4096];
+	char notexe[4096], batdir[4096];
+	wchar_t *saved_path;
 	char good_slash[4200], missing[4200], explicit_path[4400];
 	char *p;
 	const char *dirs[2];
@@ -269,7 +356,13 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 		(int)sizeof(semi)) ||
 	    !make_dir(L"isdir", wisdir,
 		sizeof(wisdir) / sizeof(wisdir[0]), isdir,
-		(int)sizeof(isdir))) {
+		(int)sizeof(isdir)) ||
+	    !make_dir(L"notexe", wnotexe,
+		sizeof(wnotexe) / sizeof(wnotexe[0]), notexe,
+		(int)sizeof(notexe)) ||
+	    !make_dir(L"batdir", wbatdir,
+		sizeof(wbatdir) / sizeof(wbatdir[0]), batdir,
+		(int)sizeof(batdir))) {
 		skipping("Can't create the directories for the test");
 		return;
 	}
@@ -277,12 +370,18 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	 * "myfilter" is the program.  "my.filter.long" is the same program
 	 * under a name whose last suffix is longer than four characters, so
 	 * ".exe" is appended to it as well.  "isdir" holds a directory named
-	 * like the program instead of the program.
+	 * like the program instead of the program, and "notexe" holds a file
+	 * that has the program's name but is not an executable image.
 	 */
 	if (!put_program(wgood, L"myfilter.exe") ||
 	    !put_program(wgood, L"my.filter.long.exe") ||
 	    !put_program(wsemi, L"myfilter.exe") ||
-	    !make_subdir(wisdir, L"myfilter.exe")) {
+	    !make_subdir(wisdir, L"myfilter.exe") ||
+	    !put_text_file(wnotexe, L"myfilter.exe",
+		"This is not an executable image.\r\n") ||
+	    !put_text_file(wbatdir, L"myfilter.bat", "@more\r\n") ||
+	    !put_text_file(wbatdir, L"myfilter.cmd", "@more\r\n") ||
+	    !put_text_file(wbatdir, L"myfilter.bat..bat", "@more\r\n")) {
 		skipping("Can't lay out the program that this test needs");
 		return;
 	}
@@ -337,6 +436,20 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	dirs[1] = good;
 	check_program(dirs, 2, cmd, 1);
 
+	/*
+	 * A file that has the program's name but is not an executable image
+	 * is not skipped, though.  The lookup selects it, starting it fails,
+	 * and the directory that does have the program is never reached: the
+	 * second case here finds nothing, where the one above it finds the
+	 * program.  That is this platform's search, which does not consider
+	 * whether a file can be run; the POSIX lookup checks access(X_OK),
+	 * so "good" would win there.
+	 */
+	dirs[0] = notexe;
+	check_program(dirs, 1, cmd, 0);
+	dirs[1] = good;
+	check_program(dirs, 2, cmd, 0);
+
 	/* No directory at all means that no program is found by name. */
 	check_program(NULL, 0, cmd, 0);
 
@@ -370,5 +483,54 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	 */
 	dirs[0] = empty;
 	check_program(dirs, 1, explicit_path, 1);
+
+	/*
+	 * A program whose name ends in ".bat" or ".cmd" is not run when the
+	 * search directories are set.  CreateProcess() runs such a file
+	 * through cmd.exe and the command line, which carries the bare name,
+	 * so cmd.exe would look that name up again and the directories would
+	 * not constrain it.
+	 *
+	 * "batdir" holds working copies and goes on PATH for these cases,
+	 * which is what makes them mean anything: with no copy that cmd.exe
+	 * can find, they would pass whether the rule is there or not, since
+	 * cmd.exe would fail to resolve the name either way.  With the copy
+	 * reachable, dropping the rule makes cmd.exe run it and these cases
+	 * fail.  The first one is the control that proves the copy does run,
+	 * so the others cannot pass for the wrong reason.
+	 *
+	 * The commands carry an argument because without one the command
+	 * line repeats the program name, and cmd.exe fails on the doubled
+	 * name rather than on the lookup.
+	 */
+	if (!path_prepend(wbatdir, &saved_path)) {
+		skipping("Can't put the batch directory on PATH");
+		return;
+	}
+	/* Control: with no directories set, the copy on PATH runs. */
+	check_program(NULL, -1, "myfilter.bat -x", 1);
+	/* With them set, it does not, even from a directory that has it. */
+	dirs[0] = batdir;
+	check_program(dirs, 1, "myfilter.bat -x", 0);
+	check_program(dirs, 1, "myfilter.cmd -x", 0);
+	/* The extension is recognised whatever its case. */
+	check_program(dirs, 1, "MYFILTER.BAT -x", 0);
+	check_program(dirs, 1, "MyFilter.Cmd -x", 0);
+
+	/*
+	 * A trailing dot or space does not make a name any less of a batch
+	 * file: Windows ignores both in the last component of a path, so
+	 * "myfilter.bat." opens "myfilter.bat" and CreateProcess() hands it
+	 * to cmd.exe just the same.
+	 *
+	 * cmd.exe then resolves the name it was given by appending each
+	 * PATHEXT entry, so "myfilter.bat." reaches "myfilter.bat..bat",
+	 * which is why that file is in the directory on PATH.  Without the
+	 * trailing characters being ignored, this case runs it.  Only the
+	 * one name is checked: with nothing for cmd.exe to resolve, a case
+	 * cannot tell the two behaviours apart.
+	 */
+	check_program(dirs, 1, "myfilter.bat. -x", 0);
+	path_restore(saved_path);
 #endif
 }

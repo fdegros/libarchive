@@ -137,6 +137,11 @@ is_batch_name(const char *name)
 	size_t len = strlen(name);
 	const char *e;
 
+	/* Windows ignores trailing dots and spaces in the last component of
+	 * a path, so "x.bat." and "x.bat " name the file "x.bat", and
+	 * CreateProcess() hands all three to cmd.exe alike. */
+	while (len > 0 && (name[len - 1] == '.' || name[len - 1] == ' '))
+		len--;
 	if (len < 4)
 		return (0);
 	e = name + len - 4;

@@ -159,6 +159,8 @@ Only the
 directories of
 .Fa dirs
 are searched, in this order.
+On POSIX, a file of that name that cannot be executed is skipped, and the
+search goes on to the next directory.
 If
 .Fa dir_count
 is zero, no program is found by name.
@@ -180,6 +182,7 @@ or
 is not run, because
 .Pa cmd.exe
 would look its name up again outside of the directories.
+Any other file of that name is used, whether or not it can be run.
 The strings are copied.
 Call this function before opening the archive.
 A later call replaces an earlier one.
