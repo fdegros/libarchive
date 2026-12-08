@@ -380,7 +380,8 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	    !put_text_file(wnotexe, L"myfilter.exe",
 		"This is not an executable image.\r\n") ||
 	    !put_text_file(wbatdir, L"myfilter.bat", "@more\r\n") ||
-	    !put_text_file(wbatdir, L"myfilter.cmd", "@more\r\n")) {
+	    !put_text_file(wbatdir, L"myfilter.cmd", "@more\r\n") ||
+	    !put_text_file(wbatdir, L"myfilter.bat..bat", "@more\r\n")) {
 		skipping("Can't lay out the program that this test needs");
 		return;
 	}
@@ -515,6 +516,21 @@ DEFINE_TEST(test_archive_read_set_program_search_dirs_windows)
 	/* The extension is recognised whatever its case. */
 	check_program(dirs, 1, "MYFILTER.BAT -x", 0);
 	check_program(dirs, 1, "MyFilter.Cmd -x", 0);
+
+	/*
+	 * A trailing dot or space does not make a name any less of a batch
+	 * file: Windows ignores both in the last component of a path, so
+	 * "myfilter.bat." opens "myfilter.bat" and CreateProcess() hands it
+	 * to cmd.exe just the same.
+	 *
+	 * cmd.exe then resolves the name it was given by appending each
+	 * PATHEXT entry, so "myfilter.bat." reaches "myfilter.bat..bat",
+	 * which is why that file is in the directory on PATH.  Without the
+	 * trailing characters being ignored, this case runs it.  Only the
+	 * one name is checked: with nothing for cmd.exe to resolve, a case
+	 * cannot tell the two behaviours apart.
+	 */
+	check_program(dirs, 1, "myfilter.bat. -x", 0);
 	path_restore(saved_path);
 #endif
 }
